@@ -1,0 +1,165 @@
+#!/usr/bin/env python3
+"""元宝网页端微信扫码登录：无头浏览器（独立 profile）出二维码 → 人用微信扫 → 存 cookie 给 wcx.py 用。
+
+用法（建议后台跑）：
+  nohup /workspace/yb-venv/bin/python yuanbao_login.py > /workspace/yuanbao-login/login.log 2>&1 &
+产物（默认目录 /workspace/yuanbao-login，可用 YB_LOGIN_DIR 改）：
+  qr.png      当前二维码截图（失效会自动刷新并覆盖）
+  status.txt  waiting / scanned / logged_in / error:<原因>
+登录成功后 cookie 写入 ~/agent-data/secrets/wcx_yuanbao.cookie（权限 600；不会打印内容）。
+重新登录：直接再跑一次（会先清掉旧的独立 profile）。最长等 20 分钟。
+依赖：pip install playwright（装在 venv），浏览器用已有的 chromium headless shell 或 YB_CHROME 指定。
+不会碰箱内桌面浏览器及其 cookie。
+"""
+import glob, os, shutil, sys, time
+
+from playwright.sync_api import sync_playwright
+
+D = os.environ.get("YB_LOGIN_DIR", "/workspace/yuanbao-login")
+PROFILE = os.path.join(D, "profile")
+QR = os.path.join(D, "qr.png")
+ST = os.path.join(D, "status.txt")
+OUT = os.environ.get("WCX_YUANBAO_COOKIE_FILE",
+                     os.path.expanduser("~/agent-data/secrets/wcx_yuanbao.cookie"))
+MAX_WAIT = 20 * 60
+REFRESH_EVERY = 110  # 秒；二维码没被扫就主动换新的，不等它失效
+UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+
+
+def status(s):
+    with open(ST, "w") as f:
+        f.write(s)
+    print(time.strftime("%H:%M:%S"), "status:", s, flush=True)
+
+
+def chrome_path():
+    p = os.environ.get("YB_CHROME")
+    if p:
+        return p
+    c = sorted(glob.glob(os.path.expanduser(
+        "~/.cache/ms-playwright/chromium_headless_shell-*/chrome-headless-shell-linux64/chrome-headless-shell")))
+    return c[-1] if c else None
+
+
+def qr_frame(pg):
+    for f in pg.frames:
+        if "open.weixin.qq.com/connect/qrconnect" in f.url:
+            return f
+    return None
+
+
+def snap_qr(pg):
+    """只截二维码本体（含白边），不带登录框其它部分。"""
+    fr = qr_frame(pg)
+    if not fr:
+        return False
+    best = None
+    for img in fr.query_selector_all("img[src*='/connect/qrcode/']"):
+        bb = img.bounding_box()
+        if bb and bb["width"] > 100 and (best is None or bb["width"] > best["width"]):
+            best = bb
+    if not best:
+        return False
+    pad = 30  # 二维码四周留白，手机更好扫
+    clip = {"x": max(best["x"] - pad, 0), "y": max(best["y"] - pad, 0),
+            "width": best["width"] + 2 * pad, "height": best["height"] + 2 * pad}
+    tmp = QR + ".tmp.png"
+    pg.screenshot(path=tmp, clip=clip)
+    os.replace(tmp, QR)
+    return True
+
+
+def logged_in(ctx):
+    names = {c["name"] for c in ctx.cookies("https://yuanbao.tencent.com")}
+    if not {"hy_user", "hy_token"} <= names:
+        return False
+    r = ctx.request.get("https://yuanbao.tencent.com/api/getuserinfo")
+    return r.status == 200
+
+
+def save_cookie(ctx):
+    cs = ctx.cookies("https://yuanbao.tencent.com")
+    header = "; ".join(f"{c['name']}={c['value']}" for c in cs)
+    os.makedirs(os.path.dirname(OUT), exist_ok=True)
+    fd = os.open(OUT, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(header)
+    os.chmod(OUT, 0o600)
+
+
+def open_login(pg):
+    pg.goto("https://yuanbao.tencent.com/", wait_until="domcontentloaded", timeout=60000)
+    # 未登录时页面会自动弹登录框；没弹就点右上角「登录」，再选「微信」
+    for _ in range(20):
+        if qr_frame(pg):
+            return True
+        pg.wait_for_timeout(1000)
+    try:
+        pg.get_by_text("登录", exact=True).first.click(timeout=5000)
+        pg.wait_for_timeout(3000)
+    except Exception:
+        pass
+    return qr_frame(pg) is not None
+
+
+def main():
+    os.makedirs(D, exist_ok=True)
+    for f in (QR,):
+        if os.path.exists(f):
+            os.remove(f)
+    shutil.rmtree(PROFILE, ignore_errors=True)
+    status("waiting")
+    exe = chrome_path()
+    t_start = time.time()
+    with sync_playwright() as p:
+        ctx = p.chromium.launch_persistent_context(
+            PROFILE, headless=True, executable_path=exe, args=["--no-sandbox"],
+            viewport={"width": 1280, "height": 800}, device_scale_factor=2, locale="zh-CN", user_agent=UA)
+        try:
+            pg = ctx.pages[0] if ctx.pages else ctx.new_page()
+            t_qr = 0
+            scanned = False
+            while time.time() - t_start < MAX_WAIT:
+                if logged_in(ctx):
+                    save_cookie(ctx)
+                    status("logged_in")
+                    print("cookie 已保存到", OUT, "（内容未打印）", flush=True)
+                    return 0
+                fr = qr_frame(pg)
+                txt = ""
+                if fr:
+                    try:
+                        txt = fr.inner_text("body", timeout=2000)
+                    except Exception:
+                        pass
+                now_scanned = any(k in txt for k in ("扫描成功", "轻触", "确认登录", "在微信中"))
+                expired = any(k in txt for k in ("失效", "过期", "刷新"))
+                if now_scanned and not scanned:
+                    scanned = True
+                    status("scanned")
+                if (not fr) or expired or (not scanned and time.time() - t_qr > REFRESH_EVERY):
+                    scanned = False
+                    if open_login(pg):
+                        pg.wait_for_timeout(2500)
+                        if snap_qr(pg):
+                            t_qr = time.time()
+                            status("waiting")
+                    else:
+                        print("没能打开登录框，稍后重试", flush=True)
+                        time.sleep(5)
+                elif not scanned and not os.path.exists(QR):
+                    snap_qr(pg)
+                time.sleep(1.5)
+            status("error:timeout 20分钟内没有扫码登录成功")
+            return 2
+        finally:
+            ctx.close()
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as e:
+        status(f"error:{type(e).__name__}: {str(e)[:200]}")
+        raise
