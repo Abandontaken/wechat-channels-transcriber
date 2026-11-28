@@ -77,6 +77,116 @@ def cuke_parse(share_url, timeout=300):
     raise RuntimeError("CukeDown 连接结束但没有返回结果")
 
 
+# ---------- 1b. 自建解析：公开预览页 + 元宝网页端（需要 Scott 自己的元宝登录态） ----------
+# 原理（依据：开源项目 ltaoo/wx_channels_download 的 yuanbao.go、ythx-101/sph-download 的 resolve.py 源码，
+#       本文件为按同一流程的独立实现）：
+#   1) 视频号公开预览页接口匿名可读：文案、作者、互动数、封面——但不给视频地址（实测）。
+#   2) 元宝网页端接口 get_parse_result 能把 sph 链接换成一个临时访问凭据（token + eid），
+#      这一步必须带元宝登录态（实测：匿名请求返回 401）。
+#   3) 用凭据再请求预览接口，就拿到视频号 CDN 上可直接播放的 mp4 地址（这条路径的视频是未加密的）。
+PREVIEW = "https://channels.weixin.qq.com"
+YB = "https://yuanbao.tencent.com"
+YB_COOKIE_FILE = os.environ.get("WCX_YUANBAO_COOKIE_FILE",
+                                os.path.expanduser("~/agent-data/secrets/wcx_yuanbao.cookie"))
+
+
+class LoginProblem(RuntimeError):
+    pass
+
+
+def load_yb_cookie():
+    v = os.environ.get("WCX_YUANBAO_COOKIE", "").strip()
+    if v:
+        return v
+    if os.path.isfile(YB_COOKIE_FILE):
+        return open(YB_COOKIE_FILE, encoding="utf-8").read().strip() or None
+    return None
+
+
+def short_id_of(link):
+    m = re.search(r"/sph/([A-Za-z0-9_\-]+)", link) or re.search(r"[?&]id=([A-Za-z0-9_\-]+)", link)
+    return m.group(1) if m else None
+
+
+def _post(url, payload, headers):
+    h = {"Content-Type": "application/json", "Accept": "application/json, text/plain, */*",
+         "User-Agent": UA}
+    h.update(headers)
+    r = requests.post(url, json=payload, headers=h, timeout=30)
+    return r
+
+
+def public_feed(short_id):
+    """匿名取公开预览数据（文案/作者/封面），不含视频地址。"""
+    r = _post(PREVIEW + "/finder-preview/api/feed/get_feed_info",
+              {"baseReq": {"generalToken": ""}, "shortUri": short_id},
+              {"Origin": PREVIEW, "Referer": f"{PREVIEW}/finder-preview/pages/sph?id={short_id}"})
+    d = r.json()
+    if d.get("errCode") != 0:
+        raise RuntimeError(f"公开预览接口失败：{d.get('errCode')} {d.get('errMsg')}")
+    return d.get("data") or {}
+
+
+def yuanbao_parse(link, cookie):
+    sid = short_id_of(link)
+    if not sid:
+        raise RuntimeError("链接里取不到视频号短码")
+    pub = public_feed(sid)
+    feed0, auth0 = pub.get("feedInfo") or {}, pub.get("authorInfo") or {}
+    cm = {}
+    for it in cookie.split(";"):
+        if "=" in it:
+            k, v = it.strip().split("=", 1)
+            cm[k] = v
+    if not cm.get("hy_user") or not cm.get("hy_token"):
+        raise LoginProblem("元宝登录态缺 hy_user/hy_token，需重新登录元宝网页端并更新 cookie")
+    r = _post(YB + "/api/weixin/get_parse_result",
+              {"type": "video_channel_url", "url": f"https://weixin.qq.com/sph/{sid}", "scene": 1},
+              {"Origin": YB, "Referer": YB + "/", "X-Requested-With": "XMLHttpRequest",
+               "X-Source": "web", "X-Platform": "mac", "X-Language": "zh-CN",
+               "X-Id": cm["hy_user"], "T-Userid": cm["hy_user"], "Cookie": cookie})
+    if r.status_code in (401, 403):
+        raise LoginProblem(f"元宝登录态失效（HTTP {r.status_code}）")
+    pr = r.json()
+    code = str((pr.get("error") or {}).get("code") or pr.get("code") or "")
+    if code in ("20000", "401", "1001", "20036"):
+        raise LoginProblem(f"元宝登录态失效（错误码 {code}）")
+    pd = pr.get("data") or {}
+    q = {}
+    if pd.get("playable_url"):
+        from urllib.parse import urlparse, parse_qs
+        q = {k: v[0] for k, v in parse_qs(urlparse(pd["playable_url"]).query).items()}
+    token, eid = q.get("token", ""), q.get("eid") or pd.get("wx_export_id", "")
+    if not token or not eid:
+        raise RuntimeError(f"元宝没给出临时凭据（code={pr.get('code')} msg={pr.get('msg')}），可能不是视频或已失效")
+    from urllib.parse import quote
+    page = PREVIEW + "/finder-preview/pages/feed"
+    rid = f"{int(time.time()):x}-" + uuid.uuid4().hex[:8]
+    r2 = _post(f"{PREVIEW}/finder-preview/api/feed/get_feed_info?_rid={rid}&_pageUrl={quote(page, safe=':')}",
+               {"baseReq": {"generalToken": token}, "exportId": eid},
+               {"Origin": PREVIEW,
+                "Referer": f"{page}?entry_card_type=48&comment_scene=39&appid=0&token={quote(token, safe='')}"
+                           f"&entry_scene=0&eid={quote(eid, safe='')}"})
+    d2 = (r2.json().get("data") or {})
+    em = d2.get("errMsg") or {}
+    if em.get("type") or em.get("title"):
+        raise RuntimeError(f"视频不可播放：{re.sub('<[^>]+>', '', str(em.get('title') or ''))}")
+    fi = d2.get("feedInfo") or {}
+    url = None
+    for k in ("h264VideoInfo", "h265VideoInfo"):
+        url = (fi.get(k) or {}).get("videoUrl")
+        if url:
+            break
+    url = url or fi.get("videoUrl")
+    if not url:
+        raise RuntimeError("解析成功但没有视频地址（可能是图文）")
+    desc = feed0.get("description") or fi.get("description") or ""
+    return {"title": desc, "author": {"name": auth0.get("nickname", "")},
+            "copywriting": {"clean_body": re.sub(r"#\S+", "", desc).strip() or desc, "full_text": desc,
+                            "author_name": auth0.get("nickname", "")},
+            "best_video": {"url": url}, "cover_url": feed0.get("coverUrl")}
+
+
 # ---------- 2. 下载 ----------
 def download(url, path, headers=None):
     h = {"User-Agent": UA, "Referer": "https://channels.weixin.qq.com/"}
@@ -264,6 +374,8 @@ def main():
     ap.add_argument("--title", help="配合 --file 使用的标题")
     ap.add_argument("--out", default=os.environ.get("WCX_OUT", "/workspace/wechat-channels"))
     ap.add_argument("--asr", default="auto", choices=["auto", "volc", "groq", "whisper"])
+    ap.add_argument("--backend", default="auto", choices=["auto", "yuanbao", "cuke"],
+                    help="下载解析后端：auto=有元宝登录态先走元宝，失败或没配就走 cuke；yuanbao/cuke=只用一个")
     ap.add_argument("--no-asr", action="store_true", help="只下载不转写")
     ap.add_argument("--hotwords", default="", help="逗号分隔的热词（只对火山生效）")
     ap.add_argument("--speakers", action="store_true", help="火山区分说话人（访谈类有用）")
@@ -284,7 +396,27 @@ def main():
         if not link:
             sys.exit("没找到视频号链接（应形如 https://weixin.qq.com/sph/xxxx）")
         t0 = time.time()
-        data = cuke_parse(link)
+        data, source = None, None
+        yb = load_yb_cookie() if a.backend in ("auto", "yuanbao") else None
+        if a.backend == "yuanbao" and not yb:
+            sys.exit("没有配置元宝登录态（环境变量 WCX_YUANBAO_COOKIE 或文件 " + YB_COOKIE_FILE + "）")
+        if yb:
+            try:
+                data = yuanbao_parse(link, yb)
+                source = "自建：视频号公开预览页 + 元宝网页端解析（用 Scott 自己的元宝登录态，不经第三方解析站）"
+                log("元宝路线解析成功")
+            except LoginProblem as e:
+                log("元宝路线登录态问题：", e)
+                if a.backend == "yuanbao":
+                    sys.exit(str(e))
+            except Exception as e:
+                log("元宝路线失败：", e)
+                if a.backend == "yuanbao":
+                    sys.exit(str(e))
+        if data is None:
+            data = cuke_parse(link)
+            source = ("CukeDown 匿名解析（cuke.io → BugPk 公益接口），返回腾讯 CDN 直链；"
+                      "分享链接经过上述第三方服务器")
         meta["t_parse"] = round(time.time() - t0, 1)
         cw = data.get("copywriting") or {}
         title = (cw.get("clean_body") or data.get("title") or link.rsplit("/", 1)[-1]).strip()
@@ -292,12 +424,10 @@ def main():
         short = safe(re.split(r"[？?！!。\n]", title)[0])
         meta.update(title=title, short_title=short, author=author, share_url=link,
                     caption=cw.get("full_text") or data.get("title"),
-                    parse_source="CukeDown 匿名解析（cuke.io → BugPk 公益接口），返回腾讯 CDN 直链；"
-                                 "分享链接经过上述第三方服务器",
-                    cukedown_notice=data.get("notice"))
+                    parse_source=source, cukedown_notice=data.get("notice"))
         media_url = (data.get("best_video") or {}).get("url") or data.get("video_url")
         if not media_url:
-            sys.exit("CukeDown 只返回了封面、没有视频直链（可能是直播/付费/私密内容）")
+            sys.exit("解析只返回了封面、没有视频直链（可能是直播/付费/私密内容）")
         d = os.path.join(a.out, f"{datetime.date.today():%Y%m%d}_{safe(author, 20)}_{short}")
         os.makedirs(d, exist_ok=True)
         vpath = os.path.join(d, "video.mp4")
