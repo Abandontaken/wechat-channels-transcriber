@@ -2,8 +2,10 @@
 """视频号（微信视频号）下载 + 口播转写，输出本地 Markdown / SRT。
 
 流程：
-  1. 用 CukeDown (cuke.io) 的匿名网页解析接口，把 weixin.qq.com/sph/... 分享链接
-     换成腾讯 CDN 直链（分享链接会经过 cuke.io 及其背后的 BugPk 公益接口这两个第三方）。
+  1. 把 weixin.qq.com/sph/... 分享链接换成腾讯 CDN 直链。默认 --backend auto：
+       若本机已配置元宝登录态，走自建解析（公开预览页 + 元宝网页端，不经第三方解析站）；
+       没配或登录态失效时，再走 CukeDown (cuke.io → BugPk 公益接口)。
+     登录态用 scripts/yuanbao_login.py 扫码获取，存在 ~/agent-data/secrets/wcx_yuanbao.cookie。
   2. 直接从腾讯 CDN 下载 MP4（不走 cuke.io 的代理，不吃它的慢速通道）。
   3. 视频自带字幕轨就直接用字幕；否则做语音转写：
        volc  = 火山引擎 豆包录音文件识别 2.0（中文最准，需 VOLC_SPEECH_ACCESS_TOKEN；
@@ -19,7 +21,8 @@
   python3 wcx.py "<含链接的分享文字>" --asr groq --out /workspace/wechat-channels
   python3 wcx.py --file 本地.mp4 --title 标题    # 已有视频文件，只转写
   python3 wcx.py <链接> --no-asr                  # 只下载
-只依赖 Python3 标准库 + requests + ffmpeg/ffprobe。
+  python3 wcx.py <链接> --backend yuanbao --no-asr  # 只用元宝，失败不回退 cuke
+只依赖 Python3 标准库 + requests + ffmpeg/ffprobe。登录脚本另需 playwright。
 """
 import argparse, datetime, json, os, re, subprocess, sys, time, uuid
 
@@ -139,18 +142,18 @@ def yuanbao_parse(link, cookie):
             k, v = it.strip().split("=", 1)
             cm[k] = v
     if not cm.get("hy_user") or not cm.get("hy_token"):
-        raise LoginProblem("元宝登录态缺 hy_user/hy_token，需重新登录元宝网页端并更新 cookie")
+        raise LoginProblem("元宝登录态缺 hy_user/hy_token。请重新跑 scripts/yuanbao_login.py，用微信扫新的二维码后再试。")
     r = _post(YB + "/api/weixin/get_parse_result",
               {"type": "video_channel_url", "url": f"https://weixin.qq.com/sph/{sid}", "scene": 1},
               {"Origin": YB, "Referer": YB + "/", "X-Requested-With": "XMLHttpRequest",
                "X-Source": "web", "X-Platform": "mac", "X-Language": "zh-CN",
                "X-Id": cm["hy_user"], "T-Userid": cm["hy_user"], "Cookie": cookie})
     if r.status_code in (401, 403):
-        raise LoginProblem(f"元宝登录态失效（HTTP {r.status_code}）")
+        raise LoginProblem(f"元宝登录态已失效（HTTP {r.status_code}）。请重新跑 scripts/yuanbao_login.py，用微信扫新的二维码后再试。")
     pr = r.json()
     code = str((pr.get("error") or {}).get("code") or pr.get("code") or "")
     if code in ("20000", "401", "1001", "20036"):
-        raise LoginProblem(f"元宝登录态失效（错误码 {code}）")
+        raise LoginProblem(f"元宝登录态已失效（错误码 {code}）。请重新跑 scripts/yuanbao_login.py，用微信扫新的二维码后再试。")
     pd = pr.get("data") or {}
     q = {}
     if pd.get("playable_url"):
@@ -399,20 +402,22 @@ def main():
         data, source = None, None
         yb = load_yb_cookie() if a.backend in ("auto", "yuanbao") else None
         if a.backend == "yuanbao" and not yb:
-            sys.exit("没有配置元宝登录态（环境变量 WCX_YUANBAO_COOKIE 或文件 " + YB_COOKIE_FILE + "）")
+            sys.exit("没有配置元宝登录态（环境变量 WCX_YUANBAO_COOKIE 或文件 " + YB_COOKIE_FILE + "）。请重新跑 scripts/yuanbao_login.py，用微信扫新的二维码后再试。")
         if yb:
             try:
                 data = yuanbao_parse(link, yb)
-                source = "自建：视频号公开预览页 + 元宝网页端解析（用 Scott 自己的元宝登录态，不经第三方解析站）"
+                source = "自建：视频号公开预览页 + 元宝网页端解析（用本机保存的元宝登录态，不经第三方解析站）"
                 log("元宝路线解析成功")
             except LoginProblem as e:
                 log("元宝路线登录态问题：", e)
                 if a.backend == "yuanbao":
                     sys.exit(str(e))
+                log("将回退到 CukeDown（会消耗额度）。要更新登录态请跑 scripts/yuanbao_login.py")
             except Exception as e:
                 log("元宝路线失败：", e)
                 if a.backend == "yuanbao":
                     sys.exit(str(e))
+                log("将回退到 CukeDown（会消耗额度）")
         if data is None:
             data = cuke_parse(link)
             source = ("CukeDown 匿名解析（cuke.io → BugPk 公益接口），返回腾讯 CDN 直链；"

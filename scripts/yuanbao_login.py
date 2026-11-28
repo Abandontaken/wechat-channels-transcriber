@@ -2,16 +2,21 @@
 """元宝网页端微信扫码登录：无头浏览器（独立 profile）出二维码 → 人用微信扫 → 存 cookie 给 wcx.py 用。
 
 用法（建议后台跑）：
-  nohup /workspace/yb-venv/bin/python yuanbao_login.py > /workspace/yuanbao-login/login.log 2>&1 &
+  nohup python3 yuanbao_login.py > /workspace/yuanbao-login/login.log 2>&1 &
+  # 排查时加 --debug，会打印页面跳转和接口状态（仍不打印 cookie 内容）
 产物（默认目录 /workspace/yuanbao-login，可用 YB_LOGIN_DIR 改）：
   qr.png      当前二维码截图（失效会自动刷新并覆盖）
   status.txt  waiting / scanned / logged_in / error:<原因>
 登录成功后 cookie 写入 ~/agent-data/secrets/wcx_yuanbao.cookie（权限 600；不会打印内容）。
 重新登录：直接再跑一次（会先清掉旧的独立 profile）。最长等 20 分钟。
-依赖：pip install playwright（装在 venv），浏览器用已有的 chromium headless shell 或 YB_CHROME 指定。
+依赖：pip install playwright；浏览器用已有的 chromium headless shell，或用 YB_CHROME 指定。
 不会碰箱内桌面浏览器及其 cookie。
+
+扫码成功后的真实流程（2026-11-28 实测，见 yuanbao-login/login.log）：
+  主页面跳到 yuanbao.tencent.com/scan → /api/joint/login 返回 200 → 回到 /chat。
+  此时二维码 iframe 会消失，脚本必须等待回调完成，不能刷新页面，否则会打断登录。
 """
-import glob, os, shutil, sys, time
+import argparse, glob, os, shutil, sys, time
 
 from playwright.sync_api import sync_playwright
 
@@ -23,8 +28,15 @@ OUT = os.environ.get("WCX_YUANBAO_COOKIE_FILE",
                      os.path.expanduser("~/agent-data/secrets/wcx_yuanbao.cookie"))
 MAX_WAIT = 20 * 60
 REFRESH_EVERY = 110  # 秒；二维码没被扫就主动换新的，不等它失效
+CALLBACK_WAIT = 90   # 秒；进入 /scan 或 joint/login 后，至少等这么久再判断失败
 UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+DEBUG = False
+
+
+def debug(*a):
+    if DEBUG:
+        print(*a, flush=True)
 
 
 def status(s):
@@ -103,11 +115,22 @@ def open_login(pg):
     return qr_frame(pg) is not None
 
 
+def in_callback(pg, joint_ok):
+    """主页面已进入扫码回调，这时绝不能刷新。"""
+    return "/scan" in (pg.url or "") or joint_ok
+
+
 def main():
+    global DEBUG
+    ap = argparse.ArgumentParser(description="元宝网页端微信扫码登录")
+    ap.add_argument("--debug", action="store_true",
+                    help="打印页面跳转和相关接口状态（仍不打印 cookie 内容）")
+    args = ap.parse_args()
+    DEBUG = args.debug or os.environ.get("YB_LOGIN_DEBUG", "").strip() in ("1", "true", "yes")
+
     os.makedirs(D, exist_ok=True)
-    for f in (QR,):
-        if os.path.exists(f):
-            os.remove(f)
+    if os.path.exists(QR):
+        os.remove(QR)
     shutil.rmtree(PROFILE, ignore_errors=True)
     status("waiting")
     exe = chrome_path()
@@ -115,10 +138,33 @@ def main():
     with sync_playwright() as p:
         ctx = p.chromium.launch_persistent_context(
             PROFILE, headless=True, executable_path=exe, args=["--no-sandbox"],
-            viewport={"width": 1280, "height": 800}, device_scale_factor=2, locale="zh-CN", user_agent=UA)
+            viewport={"width": 1280, "height": 800}, device_scale_factor=2,
+            locale="zh-CN", user_agent=UA)
         try:
             pg = ctx.pages[0] if ctx.pages else ctx.new_page()
+            state = {"joint_ok": False}
+
+            def _nav(f):
+                u = f.url.split("?")[0]
+                if "weixin" in u or "login" in u or "callback" in u or "/scan" in u or f == pg.main_frame:
+                    debug("NAV", "main" if f == pg.main_frame else "sub", u)
+
+            def _resp(r):
+                u = r.url
+                if "yuanbao.tencent.com/api/joint/login" in u and r.status == 200:
+                    state["joint_ok"] = True
+                if DEBUG and "yuanbao.tencent.com" in u and any(
+                    k in u for k in ("login", "wx", "auth", "token", "user", "/scan")
+                ):
+                    print("RESP", r.status, u.split("?")[0], flush=True)
+
+            pg.on("framenavigated", _nav)
+            pg.on("response", _resp)
+            if DEBUG:
+                pg.on("popup", lambda x: print("POPUP", x.url.split("?")[0], flush=True))
+
             t_qr = 0
+            t_cb = 0
             scanned = False
             while time.time() - t_start < MAX_WAIT:
                 if logged_in(ctx):
@@ -126,6 +172,7 @@ def main():
                     status("logged_in")
                     print("cookie 已保存到", OUT, "（内容未打印）", flush=True)
                     return 0
+
                 fr = qr_frame(pg)
                 txt = ""
                 if fr:
@@ -134,12 +181,37 @@ def main():
                     except Exception:
                         pass
                 now_scanned = any(k in txt for k in ("扫描成功", "轻触", "确认登录", "在微信中"))
-                expired = any(k in txt for k in ("失效", "过期", "刷新"))
-                if now_scanned and not scanned:
+                expired = any(k in txt for k in ("失效", "过期"))  # 不要把「刷新」当成过期
+                callback = in_callback(pg, state["joint_ok"]) or now_scanned or (
+                    (not fr) and t_qr and not expired
+                )
+                if callback and not scanned:
                     scanned = True
                     status("scanned")
-                if (not fr) or expired or (not scanned and time.time() - t_qr > REFRESH_EVERY):
+                    t_cb = time.time()
+
+                if callback:
+                    # 等待 /scan → joint/login → /chat，期间不能刷新页面
+                    if t_cb and time.time() - t_cb > CALLBACK_WAIT:
+                        print("扫码回调已超过 90 秒仍未登录，重新出码。请再扫一次新的二维码。", flush=True)
+                        if DEBUG:
+                            try:
+                                pg.screenshot(path=os.path.join(D, "after_cb.png"))
+                                print("COOKIES", sorted({c["name"] for c in ctx.cookies()}), flush=True)
+                            except Exception as e:
+                                print("dbg err", e, flush=True)
+                        scanned = False
+                        state["joint_ok"] = False
+                        t_qr = 0
+                        t_cb = 0
+                    else:
+                        time.sleep(1)
+                        continue
+
+                if expired or (not scanned and (not fr or time.time() - t_qr > REFRESH_EVERY)):
                     scanned = False
+                    state["joint_ok"] = False
+                    t_cb = 0
                     if open_login(pg):
                         pg.wait_for_timeout(2500)
                         if snap_qr(pg):

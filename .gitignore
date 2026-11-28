@@ -1,4 +1,10 @@
 __pycache__/
+*.py[cod]
 *.mp4
 *.mp3
+*.jpg
+*.png
+*.cookie
 out/
+profile/
+yuanbao-login/
